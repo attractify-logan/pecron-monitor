@@ -133,7 +133,7 @@ def test_status_once_exact_output_for_e1500_and_e3800(capsys):
         "Device: E3800-SYNTH\n"
         "Connection: CLOUD MQTT\n"
         "==================================================\n"
-        "Status:        Unknown (-1)\n"
+        "Status:        Charging (inferred from battery current)\n"
         "Battery:       25%\n"
         "Voltage:       50.0V\n"
         "Temperature:   30°C\n"
@@ -155,6 +155,28 @@ def test_status_once_exact_output_for_e1500_and_e3800(capsys):
     monitor.authenticate.assert_called_once_with(force_offline=True, skip_local=None)
     monitor._request_status.assert_called_once_with()
     assert sleep.call_args_list == [call(5)]
+
+
+def test_f5000_host_only_status_uses_battery_direction_not_input_power(capsys):
+    kv = {
+        "host_packet_data_jdb": {
+            "host_packet_voltage": "52.5",
+            "host_packet_current": "-1.36",
+            "host_packet_status": "1",
+        },
+        "dc_data_input_hm": {"dc_input_power": "409"},
+        "ac_data_output_hm": {"ac_output_power": "369"},
+    }
+    monitor = _make_monitor([_device("DK", "F5000LFP", "Garage")], {"DK": kv}, {"DK": "LOCAL TCP"})
+    output, _ = _run_status(monitor, capsys)
+    assert "Status:        Discharging (inferred from battery current)" in output
+    assert "Net Drain:     71.4W" in output
+    assert "device_status_hm" not in kv
+
+    kv["host_packet_data_jdb"]["host_packet_current"] = 0
+    assert "Idle (inferred from battery current)" in _run_status(monitor, capsys)[0]
+    del kv["host_packet_data_jdb"]["host_packet_current"]
+    assert "Status:        Not reported" in _run_status(monitor, capsys)[0]
 
 
 def test_status_once_zero_power_has_no_estimate_and_unknown_source(capsys):

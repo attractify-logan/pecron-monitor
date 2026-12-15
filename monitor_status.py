@@ -150,9 +150,9 @@ class MonitorStatusMixin:
                     total_out = ac_out + dc_out
 
             # Compute net power drain on host battery
-            net_drain = float(_get_kv(kv, SENSOR_FIELDS["voltage"], 0)) * float(
-                _get_kv(kv, SENSOR_FIELDS["current"], 0)
-            )
+            current = _get_kv(kv, SENSOR_FIELDS["current"])
+            amps = float(current) if current is not None else 0.0
+            net_drain = float(_get_kv(kv, SENSOR_FIELDS["voltage"], 0)) * amps
             net_drain_label = "Net Drain: " if net_drain < 0 else "Net Charge:"
 
             remain = int(_get_kv(kv, SENSOR_FIELDS["remain_time"], 0))
@@ -192,17 +192,22 @@ class MonitorStatusMixin:
                         est_time_str = _fmt_hours((capacity_wh - current_charge_wh) / net_power_w)
 
             status_value = int(_get_kv(kv, SENSOR_FIELDS["device_status_hm"], -1))
-            status_str = (
-                DEVICE_STATUS_LABELS.get(int(status_value), str(status_value))
-                if status_value >= 0
-                else "Unknown"
-            )
+            if status_value >= 0:
+                label = DEVICE_STATUS_LABELS.get(status_value, str(status_value))
+                status_str = f"{label} ({status_value})"
+            elif current is not None:
+                # Host-only packets lack the overall device enum (#129). Battery
+                # current shows the net direction even during passthrough.
+                direction = "Charging" if amps > 0 else "Discharging" if amps < 0 else "Idle"
+                status_str = f"{direction} (inferred from battery current)"
+            else:
+                status_str = "Not reported"
 
             print(f"\n{'=' * 50}")
             print(f"Device: {dk}")
             print(f"Connection: {source}")
             print(f"{'=' * 50}")
-            print(f"Status:        {status_str} ({status_value})")
+            print(f"Status:        {status_str}")
             print(f"Battery:       {_get_kv(kv, SENSOR_FIELDS['battery_percent'], '?')}%")
             print(f"Voltage:       {float(_get_kv(kv, SENSOR_FIELDS['voltage'], 0)):.1f}V")
             print(f"Temperature:   {_get_kv(kv, SENSOR_FIELDS['temperature'], '?')}°C")

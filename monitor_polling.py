@@ -464,17 +464,22 @@ class MonitorPollingMixin:
             except Exception as e:
                 read_exc = e
 
-            # If a reused session was dropped by the device between polls,
-            # transparently open a fresh session and retry once before warning.
-            if reused_session and not kv and (read_exc is not None or not lt.connected):
-                log.debug(
-                    "Local TCP session closed for %s between polls; reconnecting",
-                    label,
-                )
+            # A reused socket may have expired between polls (#122). F5000LFP
+            # can also handshake but return nothing on both same-session reads
+            # (#129). Give it one fresh session, even with a custom device name.
+            dropped = reused_session and (read_exc is not None or not lt.connected)
+            if not kv and (dropped or self._find_device(device_key).get("product_key") == "p11vwW"):
+                retry_started = time.monotonic()
                 lt.disconnect()
                 lt = self._open_local_session(device_key, local_only, label)
                 if not lt:
+                    log.debug("Local TCP reconnect failed for %s", label)
                     return None
+                log.debug(
+                    "Retrying local read for %s on fresh connection after %.2fs",
+                    label,
+                    time.monotonic() - retry_started,
+                )
                 read_exc = None
                 try:
                     kv = lt.read_status()

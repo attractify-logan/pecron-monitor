@@ -66,6 +66,10 @@ class LocalTransport:
         self._lock = threading.Lock()
         self._connected = False
         self._has_connected_once = False
+        # Per-device history survives disconnects between polls.
+        self._last_read_success = None
+        self._empty_reads = 0
+        self._empty_since = None
         # Optional device-scoped controls mapping (code->info) used for id->code lookup
         self.device_key = device_key
         self.controls = controls
@@ -114,8 +118,6 @@ class LocalTransport:
                 self.disconnect()
                 return False
 
-            log.debug("Got random/IV: %s", random_str)
-
             # Step 2: Login with SHA-256 hash
             auth_hex = self.auth_key.hex()
             login_hash = hashlib.sha256(f"{auth_hex};{random_str}".encode("utf-8")).hexdigest()
@@ -151,6 +153,12 @@ class LocalTransport:
                 self._has_connected_once = True
             else:
                 log.debug("Local TCP handshake complete")
+            if self._empty_reads:
+                log.debug(
+                    "Local TCP session re-established for %s after %d empty reads",
+                    self.device_key or self.device_ip,
+                    self._empty_reads,
+                )
             return True
 
         except Exception as e:
@@ -227,152 +235,157 @@ class LocalTransport:
         cipher = AES.new(self.auth_key, AES.MODE_CBC, self._iv)
         return cipher.encrypt(pad(data, 16))
 
+    def _read_attempt(self) -> tuple[dict, str]:
+        """Send one read, keeping partial data even if the peer closes mid-burst."""
+        self._sock.sendall(_ttlv_build_packet(0x0011, b"", self._next_pid()))
+        original_timeout = self._sock.gettimeout()
+        fields = []
+        acks = 0
+        shape = None
+        payload_bytes = 0
+        end = "packet limit"
+        self._sock.settimeout(self.multi_packet_timeout)
+        try:
+            for _ in range(10):
+                stage = "receive"
+                try:
+                    resp = self._recv_packet()
+                    if not resp:
+                        end = "None response" if resp is None else "empty bytes"
+                        break
+                    stage = "parse packet"
+                    parsed = _ttlv_parse_packet(resp)
+                    cmd = parsed.get("cmd")
+                    payload = parsed.get("payload", b"")
+                    if cmd == 0x0012:
+                        acks += 1
+                        ack_bytes = len(payload)
+                        continue
+                    if cmd != 0x0014:
+                        end = "bad packet" if cmd is None else f"unexpected cmd=0x{cmd:04x}"
+                        shape = f"bytes={len(resp)} keys={list(parsed)} payload={len(payload)}B"
+                        break
+                    if not payload:
+                        shape = f"empty payload=0B keys={list(parsed)}"
+                        continue
+
+                    payload_bytes += len(payload)
+                    stage = "decrypt"
+                    plaintext = self._decrypt(payload)
+                    stage = "parse fields"
+                    packet_fields = _ttlv_parse_fields(plaintext)
+                    if not packet_fields:
+                        reason = "no parsed fields" if plaintext else "empty plaintext"
+                        shape = (
+                            f"{reason} payload={len(payload)}B plaintext={len(plaintext)}B "
+                            f"keys={list(parsed)}"
+                        )
+                    fields.extend(packet_fields)
+                    log.debug("Read packet with %d fields", len(packet_fields))
+                except socket.timeout as exc:
+                    end = f"timeout ({type(exc).__name__}: {exc})"
+                    break
+                except OSError as exc:
+                    self._connected = False
+                    end = f"{stage} {type(exc).__name__}: {exc}"
+                    break
+                except Exception as exc:
+                    # Codec errors may contain payload values. Log only shape and type.
+                    end = f"{stage} failed ({type(exc).__name__})"
+                    if stage in ("decrypt", "parse fields"):
+                        shape = f"payload={len(payload)}B keys={list(parsed)}"
+                    break
+        finally:
+            self._sock.settimeout(original_timeout)
+
+        if fields:
+            kv = _fields_to_kv(fields, controls=self.controls)
+            if kv:
+                return kv, ""
+            shape = (
+                f"unmapped fields={len(fields)} ids={[f[0] for f in fields[:10]]} "
+                f"payload={payload_bytes}B keys=[]"
+            )
+        if shape is None:
+            shape = (
+                f"ACK only payload={ack_bytes}B keys=cmd,packet_id,payload"
+                if acks
+                else "no data frame"
+            )
+        return {}, f"acks={acks} {shape}; {end}"
+
     def read_status(self) -> dict:
-        """Send read command and return kv dict matching MQTT format.
-
-        Some devices (E3800, E3600) send data split across multiple 0x0014 packets.
-        We collect all packets and merge their fields to get complete data.
-
-        E3800LFP firmware quirk: Device needs a brief pause after handshake before
-        accepting read commands. If first read returns 0 fields, wait and retry once.
-        """
+        """Collect local telemetry, allowing one delayed retry per TCP session."""
         if not self.connected:
             return {}
 
         with self._lock:
-            try:
-                # E3800LFP quirk: Add delay after handshake to prevent connection drop
-                # (some firmware versions close the socket if read comes too soon)
-                if not hasattr(self, "_first_read_done"):
-                    time.sleep(0.5)
-                    self._first_read_done = True
+            device = self.device_key or self.device_ip
+            started = time.monotonic()
+            fresh = not hasattr(self, "_first_read_done")
+            if fresh:
+                # E3800 firmware can close the socket on a read right after login.
+                time.sleep(0.5)
+                self._first_read_done = True
 
-                # Send cmd 0x0011 (read)
-                pkt = _ttlv_build_packet(0x0011, b"", self._next_pid())
-                self._sock.sendall(pkt)
+            for attempt in (1, 2):
+                try:
+                    kv, detail = self._read_attempt()
+                except Exception as exc:
+                    self._connected = False
+                    kv = {}
+                    detail = f"read failed ({type(exc).__name__})"
+                    if isinstance(exc, OSError):
+                        detail += f": {exc}"
 
-                # Collect all response packets (some devices send 3-4 packets)
-                all_fields = []
-                packets_read = 0
-                max_packets = 10  # Safety limit
+                now = time.monotonic()
+                if kv:
+                    self._last_read_success = now
+                    if self._empty_reads:
+                        log.info(
+                            "Local reads recovered for %s after %d empty responses over %.2fs "
+                            "(session=%s attempts=%d)",
+                            device,
+                            self._empty_reads,
+                            now - self._empty_since,
+                            "fresh" if fresh else "reused",
+                            attempt,
+                        )
+                        self._empty_reads = 0
+                        self._empty_since = None
+                    return kv
 
-                # Temporarily reduce socket timeout for multi-packet reads.
-                # Per-model: E3800/E3600 can take 3-4 seconds between packets
-                # (see self.multi_packet_timeout / LOCAL_READ_TIMEOUT_OVERRIDES).
-                original_timeout = self._sock.gettimeout()
-                self._sock.settimeout(self.multi_packet_timeout)
-
-                while packets_read < max_packets:
-                    try:
-                        resp = self._recv_packet()
-                        parsed = _ttlv_parse_packet(resp)
-                        cmd = parsed.get("cmd", 0)
-
-                        # Skip ACK packets (0x0012)
-                        if cmd == 0x0012:
-                            packets_read += 1
-                            continue
-
-                        # Process data packets (0x0014)
-                        if cmd == 0x0014:
-                            payload = parsed.get("payload", b"")
-                            if payload:
-                                decrypted = self._decrypt(payload)
-                                fields = _ttlv_parse_fields(decrypted)
-                                all_fields.extend(fields)
-                                packets_read += 1
-                                log.debug(
-                                    "Read packet %d with %d fields", packets_read, len(fields)
-                                )
-                        else:
-                            # Unknown command, stop reading
-                            break
-
-                    except socket.timeout:
-                        # No more packets available
-                        break
-                    except (ConnectionError, OSError) as e:
-                        # Peer closed or reset the session: keep what arrived
-                        log.debug("Local connection lost during read: %s", e)
-                        self._connected = False
-                        break
-                    except Exception as e:
-                        log.debug("Packet read error: %s", e)
-                        break
-
-                # Restore original timeout
-                self._sock.settimeout(original_timeout)
-
-                if not all_fields and not self._connected:
-                    log.debug("Local session closed before any data arrived")
-                    return {}
-
-                if not all_fields:
-                    # E3800 quirk: Sometimes device needs time to prepare data after handshake
-                    # Retry once with a longer delay
-                    if not hasattr(self, "_retried_read"):
-                        log.debug("No data fields in first read, retrying in 1s...")
-                        self._retried_read = True
-                        time.sleep(1.0)
-                        # Retry read command
-                        pkt = _ttlv_build_packet(0x0011, b"", self._next_pid())
-                        self._sock.sendall(pkt)
-                        self._sock.settimeout(self.multi_packet_timeout)
-                        all_fields = []
-                        packets_read = 0
-                        while packets_read < max_packets:
-                            try:
-                                resp = self._recv_packet()
-                                parsed = _ttlv_parse_packet(resp)
-                                cmd = parsed.get("cmd", 0)
-                                if cmd == 0x0012:
-                                    packets_read += 1
-                                    continue
-                                if cmd == 0x0014:
-                                    payload = parsed.get("payload", b"")
-                                    if payload:
-                                        decrypted = self._decrypt(payload)
-                                        fields = _ttlv_parse_fields(decrypted)
-                                        all_fields.extend(fields)
-                                        packets_read += 1
-                                        log.debug(
-                                            "Retry: read packet %d with %d fields",
-                                            packets_read,
-                                            len(fields),
-                                        )
-                                else:
-                                    break
-                            except socket.timeout:
-                                break
-                            except (ConnectionError, OSError) as e:
-                                log.debug("Local connection lost during retry read: %s", e)
-                                self._connected = False
-                                break
-                            except Exception as e:
-                                log.debug("Retry packet read error: %s", e)
-                                break
-                        self._sock.settimeout(original_timeout)
-
-                    if not all_fields:
-                        if self._connected:
-                            log.warning(
-                                "No data fields in local read response for %s (even after retry)",
-                                self.device_key or self.device_ip,
-                            )
-                        else:
-                            log.debug("Local session closed before any data arrived")
-                        return {}
-
+                if not self.connected or hasattr(self, "_retried_read"):
+                    break
                 log.debug(
-                    "Collected %d total fields from %d packets", len(all_fields), packets_read
+                    "Empty local read for %s after %.2fs: %s; retrying in 1s on same connection",
+                    device,
+                    now - started,
+                    detail,
                 )
-                kv = _fields_to_kv(all_fields, controls=self.controls)
-                return kv
+                self._retried_read = True
+                time.sleep(1.0)
 
-            except Exception as e:
-                log.debug("Local read ended: %s", e)
-                self._connected = False
-                return {}
+            if not self._empty_reads:
+                self._empty_since = started
+            self._empty_reads += 1
+            last = self._last_read_success
+            # Idle peer closes are routine; the poller reconnects transparently.
+            log.log(
+                logging.WARNING if self.connected else logging.DEBUG,
+                "%s for %s: %s; session=%s attempts=%d retry=%s consecutive=%d "
+                "duration=%.2fs last_success=%s",
+                "No data fields in local read response" if self.connected else "Local session lost",
+                device,
+                detail,
+                "fresh" if fresh else "reused",
+                attempt,
+                "same connection after 1s" if attempt == 2 else "none",
+                self._empty_reads,
+                now - started,
+                "never" if last is None else f"{now - last:.2f}s ago",
+            )
+            return {}
 
     def send_control(
         self,
