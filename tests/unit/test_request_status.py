@@ -710,6 +710,34 @@ def test_fast_local_poll_disconnects_when_peer_closes_after_delivering_data(make
     assert DEVICE_A in monitor._local_data_keys
 
 
+@pytest.mark.parametrize("recovered", [True, False])
+def test_f5000_empty_read_gets_one_fresh_session(make_config, recovered):
+    monitor = _monitor(make_config)
+    monitor.devices[0]["product_key"] = "p11vwW"
+    monitor.offline_mode = True
+    monitor.config["poll_interval"] = 70
+    local = MagicMock(connected=True)
+    monitor.local_transports[DEVICE_A] = local
+    data = {"host_packet_data_jdb": {"host_packet_voltage": 52.5}}
+    local.read_status.side_effect = [{}, data if recovered else {}]
+
+    monitor._request_status()
+
+    assert local.connect.call_count == 2
+    assert local.read_status.call_count == 2
+    assert local.method_calls[:5] == [
+        call.connect(),
+        call.read_status(),
+        call.disconnect(),
+        call.connect(),
+        call.read_status(),
+    ]
+    if recovered:
+        monitor._process_data.assert_called_once_with(DEVICE_A, data, source="LOCAL TCP")
+    else:
+        monitor._process_data.assert_not_called()
+
+
 def test_fast_local_poll_disconnects_on_empty_read_while_still_connected(make_config, caplog):
     """Issue #122: half-open silent empty read closes socket so next cycle gets a fresh one."""
     import logging

@@ -124,13 +124,13 @@ workaround for the E3600 cloud limit.
 
 The 12-hex-char `deviceKey` returned by the cloud device-list API is the same as the Wi-Fi MAC address burned into the device's radio. `device_key=682499E40D61` appears on the LAN as MAC `68:24:99:e4:0d:61`. This is useful for LAN auto-discovery (see `lan_scan.py`): a single subnet ARP scan is enough to locate every bound device, no active handshake needed.
 
-## F5000LFP local TCP returns no fields, and local-TCP control writes silently fail
+## F5000LFP local TCP reads can be intermittent, and local-TCP control writes silently fail
 
 **First documented by:** [noahbalboah/pecron-homeassistant](https://github.com/noahbalboah/pecron-homeassistant/blob/main/docs/pecron-api-quirks.md)
 **Confirmed on:** F5000LFP
 **Affects:** Local TCP (port 6607)
 
-Extends the E3600LFP local-TCP entry above. On the F5000LFP a local-TCP read returns *no* data fields at all — not even the settings subset the E3600LFP returns. The connection handshakes and the encrypted channel comes up, then the read body is empty (`No data fields in local read response`, even after retry).
+A successful handshake can be followed by an empty read, but the F5000LFP can also return full telemetry ([#129](https://github.com/attractify-logan/pecron-monitor/issues/129)). After an empty read the monitor tries one fresh TCP session. To check Wi-Fi alone with cached credentials, run `pecron-monitor --local --no-ble --status -v`. Without `--local`, cloud telemetry can fill gaps. If the device omits its overall status code, `--status` labels the battery direction inferred from current. This is not a connection error.
 
 More consequentially, **local-TCP control *writes* silently fail**: a `--control` write over local TCP is accepted with no error, but the value never actually changes (verified by reading it back over cloud REST minutes later — it stays at the old value). The reliable path for both reading settings and writing them is the **cloud REST API** (`getDeviceBusinessAttributes` / `batchControlDevice`, i.e. `--rest-only`). Setting `high_frequency_reporting` to a LAN mode does not make local reads return data, and on F5000LFP that write did not even persist (read back as the prior value). Practical rule for F5000LFP: use `--rest-only` for any settings write, and verify with a REST read-back.
 

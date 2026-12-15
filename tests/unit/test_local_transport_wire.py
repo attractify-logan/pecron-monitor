@@ -399,3 +399,85 @@ def test_read_status_treats_peer_close_before_data_as_disconnect_without_retry(c
     assert sock.sent == [bytes.fromhex("aaaa00051200010011")]
     sleep.assert_not_called()
     assert "No data fields" not in caplog.text
+
+
+@pytest.mark.parametrize(
+    ("reply", "reason"),
+    [
+        ([None], "None response"),
+        ([b""], "empty bytes"),
+        ([b"secret"], "bad packet"),
+        ([_packet(0x0012), socket.timeout("slow")], "ACK only payload=0B"),
+        ([_packet(0x0014), socket.timeout()], "empty payload=0B"),
+        ([_packet(0x0014, b"secret")], "decrypt failed (ValueError)"),
+        ([_packet(0x0014, _encrypted_payload(b"")), socket.timeout()], "empty plaintext"),
+        ([_packet(0x0014, _encrypted_payload(b"\x00")), socket.timeout()], "no parsed fields"),
+        (
+            [_packet(0x0014, _encrypted_payload(_bytes_field(500, b"secret"))), socket.timeout()],
+            "unmapped fields=1 ids=[500] payload=16B keys=[]",
+        ),
+    ],
+)
+def test_empty_read_diagnostics_preserve_shape_not_values(reply, reason, caplog):
+    transport = _connected_transport()
+    transport.device_key = "DEVICE_C"
+    transport._recv_packet = Mock(side_effect=[socket.timeout("slow"), *reply])
+    with caplog.at_level("DEBUG", logger="pecron"), patch("local_transport.time.sleep"):
+        assert transport.read_status() == {}
+
+    assert "slow" in caplog.text
+    assert "No data fields in local read response for DEVICE_C" in caplog.text
+    assert reason in caplog.text
+    assert "attempts=2 retry=same connection after 1s" in caplog.text
+    assert "last_success=never" in caplog.text
+    assert "secret" not in caplog.text
+    assert b"secret".hex() not in caplog.text
+    assert transport._sock.timeout == 10.0
+
+
+def test_empty_streak_survives_reset_and_recovers_once_on_fresh_connection(caplog):
+    transport = _connected_transport()
+    transport.device_key = "DEVICE_C"
+    data = _packet(0x0014, _encrypted_payload(_number_field(1, 75)))
+    fresh_data = _packet(0x0014, _encrypted_payload(_number_field(1, 76), iv=HANDSHAKE_IV))
+    sock = ScriptedSocket()
+    with (
+        caplog.at_level("DEBUG", logger="pecron"),
+        patch("local_transport.time") as clock,
+        patch("local_transport.socket.socket", return_value=sock),
+        patch.object(
+            transport,
+            "_recv_packet",
+            side_effect=[
+                data,
+                socket.timeout(),
+                socket.timeout(),
+                socket.timeout(),
+                ConnectionResetError("peer reset"),
+            ],
+        ) as receive,
+    ):
+        clock.monotonic.side_effect = [0, 2, 10, 13, 17, 20, 21, 25, 27, 30, 32]
+        assert transport.read_status() == {"battery_percentage": 75}
+        assert transport.read_status() == {}
+        assert "consecutive=1 duration=7.00s last_success=15.00s ago" in caplog.text
+        assert transport.read_status() == {}
+        assert "ConnectionResetError: peer reset" in caplog.text
+        assert "attempts=1 retry=none consecutive=2" in caplog.text
+        assert not transport.connected
+        receive.side_effect = [
+            _random_response(),
+            _login_response(),
+            fresh_data,
+            socket.timeout(),
+            fresh_data,
+            socket.timeout(),
+        ]
+        assert transport.connect()
+        assert transport.read_status() == {"battery_percentage": 76}
+        assert transport.read_status() == {"battery_percentage": 76}
+
+    assert "session re-established for DEVICE_C" in caplog.text
+    assert caplog.text.count("Local reads recovered") == 1
+    assert "after 2 empty responses over 17.00s" in caplog.text
+    assert HANDSHAKE_IV.decode() not in caplog.text

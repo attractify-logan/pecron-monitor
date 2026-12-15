@@ -5,6 +5,15 @@ All notable changes to pecron-monitor are documented here.
 Format follows [Keep a Changelog](https://keepachangelog.com/). This project uses [Semantic Versioning](https://semver.org/).
 
 
+## [Unreleased]
+
+### Fixed
+- F5000LFP polling tries one fresh TCP connection after an empty read. When the overall status is missing, `--status` shows the battery direction inferred from current instead of `Unknown (-1)` (#129).
+
+### Added
+- Empty local reads now report timing, retry and response details, and consecutive failures. Recovery is logged per device. Use `-v` for individual attempts and reconnects (#130).
+
+
 ## [0.8.8] - 2026-12-12
 
 ### Fixed
